@@ -1,2 +1,3 @@
 -r requirements.txt
 pytest>=8
+psycopg[binary]>=3.2   # only for tests/test_pg_schema.py (skipped without TEST_DATABASE_URL)
