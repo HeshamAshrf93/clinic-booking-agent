@@ -10,9 +10,9 @@ from __future__ import annotations
 import argparse
 import logging
 
-from app.agent import BookingAgent
 from app.config import load_settings
 from app.db import Database
+from app.graph import build_engine
 from app.llm import build_llm
 
 
@@ -26,7 +26,7 @@ def main() -> None:
     settings = load_settings()
     db = Database(settings.db_path)
     db.init()
-    agent = BookingAgent(settings, db, build_llm(settings))
+    agent = build_engine(settings, db, build_llm(settings))
 
     print(f"{settings.clinic_name} booking agent. Type 'exit' to quit.\n")
     while True:

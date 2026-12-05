@@ -141,6 +141,12 @@ chat.py         terminal chat
 tests/          pytest suite
 ```
 
+## v2 in progress
+
+v2 rebuilds the agent as a multi-agent system on LangGraph with PostgreSQL, memory, human-in-the-loop,
+an MCP server and evaluation. Design and progress: [docs/ARCHITECTURE_V2.md](docs/ARCHITECTURE_V2.md).
+Run the new stack with `docker compose up --build`.
+
 ## Next steps
 
 - Evaluation set: score the agent on real Arabic booking conversations (correct tool, correct slot, no

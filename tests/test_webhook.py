@@ -4,6 +4,7 @@ import json
 
 from fastapi.testclient import TestClient
 
+from app.graph import GREETING_REPLY
 from app.llm import LLMResult, ScriptedLLM
 from app.main import create_app
 
@@ -62,7 +63,8 @@ def test_signed_message_gets_a_reply_once(settings):
     headers = {"X-Hub-Signature-256": sign(body)}
     assert client.post("/webhook", content=body, headers=headers).status_code == 200
     assert client.post("/webhook", content=body, headers=headers).status_code == 200  # Meta retry
-    assert sent == [("201000000001", "أهلاً! أقدر أساعدك تحجز.")]
+    # "hello" is answered by the graph's smalltalk node, in the patient's language, with no LLM call.
+    assert sent == [("201000000001", GREETING_REPLY["en"])]
 
 
 def test_chat_endpoint_is_off_unless_demo_mode(settings):
@@ -82,5 +84,5 @@ def test_demo_page_and_chat_when_demo_mode_is_on(settings):
     client = TestClient(app)
     page = client.get("/")
     assert page.status_code == 200 and "textContent" in page.text and "innerHTML" not in page.text.split("<script>")[1]
-    assert client.post("/chat", json={"phone": "201000000001", "text": "أهلاً"}).json() == {"reply": "أهلاً"}
+    assert client.post("/chat", json={"phone": "201000000001", "text": "أهلاً"}).json() == {"reply": GREETING_REPLY["ar"]}
     assert client.post("/chat", json={"phone": "not-a-phone", "text": "hi"}).status_code == 422

@@ -1,0 +1,45 @@
+# Local stack: the agent API + PostgreSQL 16.
+#   1. cp .env.example .env   (fill in the API keys and POSTGRES_PASSWORD)
+#   2. docker compose up --build
+#   3. open http://localhost:8000  (with DEMO_MODE=true)
+# Both ports are bound to 127.0.0.1 only, so nothing is exposed to your network.
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: clinic
+      POSTGRES_USER: clinic
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Runs once, on the first start with an empty volume: schema, then demo data.
+      - ./db:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U clinic -d clinic"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  app:
+    build: .
+    env_file: .env
+    environment:
+      # Read by the v2 code as it moves to Postgres (v1 still uses the SQLite file in /data).
+      DATABASE_URL: postgresql://clinic:${POSTGRES_PASSWORD}@db:5432/clinic
+      DB_PATH: /data/clinic.db
+    volumes:
+      - appdata:/data
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  appdata:

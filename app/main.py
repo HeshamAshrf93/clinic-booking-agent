@@ -14,9 +14,9 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
-from .agent import BookingAgent
 from .config import Settings, load_settings
 from .db import Database
+from .graph import build_engine
 from .llm import LLM, build_llm
 from .voice import MAX_AUDIO_BYTES, TranscriptionError, transcribe
 from .whatsapp import mask_phone, parse_text_messages, send_text, valid_signature
@@ -37,7 +37,7 @@ def create_app(settings: Settings | None = None, llm: LLM | None = None, send=se
     settings = settings or load_settings()
     db = Database(settings.db_path)
     db.init()
-    agent = BookingAgent(settings, db, llm or build_llm(settings))
+    agent = build_engine(settings, db, llm or build_llm(settings))
     # One SQLite connection is shared, so handle one conversation turn at a time.
     # Plenty for a single clinic; move to Postgres + a queue to scale out.
     lock = threading.Lock()

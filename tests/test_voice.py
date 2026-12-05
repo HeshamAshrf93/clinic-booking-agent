@@ -6,7 +6,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app.llm import LLMResult, ScriptedLLM
+from app.llm import LLMResult, ScriptedLLM, ToolCall
 from app.main import create_app
 from app.voice import TranscriptionError, transcribe
 
@@ -43,7 +43,11 @@ def test_voice_endpoint_transcribes_then_runs_the_agent(settings, monkeypatch):
     import app.main as main
 
     monkeypatch.setattr(main, "transcribe", lambda s, audio, ctype: "عايز أحجز")
-    app = create_app(replace(settings, demo_mode=True), llm=ScriptedLLM([LLMResult(text="أكيد، يوم إيه؟")]))
+    script = [
+        LLMResult(tool_calls=[ToolCall("route", {"intent": "booking"})]),  # router
+        LLMResult(text="أكيد، يوم إيه؟"),  # booking agent
+    ]
+    app = create_app(replace(settings, demo_mode=True), llm=ScriptedLLM(script))
     client = TestClient(app)
     r = client.post("/voice", params={"phone": "201000000001"}, content=b"x" * 3000, headers={"Content-Type": "audio/webm"})
     assert r.json() == {"transcript": "عايز أحجز", "reply": "أكيد، يوم إيه؟"}
