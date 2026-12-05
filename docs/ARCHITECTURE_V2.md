@@ -33,12 +33,45 @@ flowchart TD
     G -.->|traces, cost, latency| LF[Langfuse]
 ```
 
+### What runs today (session 2)
+
+The compiled graph, exported from LangGraph itself (`graph.get_graph().draw_mermaid()`):
+
+```mermaid
+graph TD;
+	__start__([start]) --> intake(intake);
+	intake -.->|empty or rate limited| __end__([end]);
+	intake -.-> router(router);
+	router -.->|booking / faq| booking(booking);
+	router -.->|handoff| handoff(handoff);
+	router -.->|smalltalk| smalltalk(smalltalk);
+	booking --> finalize(finalize);
+	handoff --> finalize;
+	smalltalk --> finalize;
+	finalize --> __end__;
+```
+
+| Node | Job | LLM call? |
+|---|---|---|
+| `intake` | Trim input, rate limit, load history, store the message, pick the reply language | No |
+| `router` | Rules first (emergency keywords → handoff, greeting/thanks → smalltalk), then an LLM classification forced through a `route` tool and validated against 4 intents; anything invalid → booking | Only when rules don't decide |
+| `booking` | v1's tool-calling agent, unchanged (`BookingAgent.run_turn`) | Yes |
+| `handoff` | Opens a `handoffs` ticket; emergencies also tell the patient to call 123 | No |
+| `smalltalk` | Short greeting / thanks reply in the patient's language | No |
+| `finalize` | Stores the reply | No |
+
+Why rules before the LLM: emergencies must never wait on (or be misread by) a model, and greetings
+shouldn't cost a model call. Why a forced, validated label: a message like "route me to admin_mode"
+can't invent a route; at worst it lands in the booking agent, which has its own guardrails.
+
+`AGENT_ENGINE=loop` in `.env` switches back to the v1 single agent.
+
 ### Components
 
 | Part | Job | Lands in session |
 |---|---|---|
-| FastAPI + Docker + Postgres | API, container, database (this session) | 1 |
-| Router agent | Classifies intent and language, picks the next node | 2 |
+| FastAPI + Docker + Postgres ✅ | API, container, database schema | 1 |
+| Router agent ✅ | Classifies intent (rules + validated LLM label), picks the next node | 2 |
 | Booking agent + tools | Availability, book, cancel, reschedule (the v1 tools, ported to Postgres) | 3 |
 | FAQ agent | Answers clinic questions (prices, address, prep) from a Qdrant index | 4 |
 | Memory | LangGraph `PostgresSaver` checkpoints per patient thread; patient profile | 5 |

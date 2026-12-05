@@ -65,6 +65,9 @@ class Settings:
     max_agent_steps: int = field(default_factory=lambda: int(os.getenv("MAX_AGENT_STEPS", "6")))
     max_messages_per_hour: int = field(default_factory=lambda: int(os.getenv("MAX_MESSAGES_PER_HOUR", "30")))
 
+    # Conversation engine: "graph" = v2 LangGraph multi-agent (default), "loop" = v1 single agent.
+    agent_engine: str = field(default_factory=lambda: os.getenv("AGENT_ENGINE", "graph").strip().lower())
+
     # Local demo endpoint (/chat). Off by default: it lets the caller pick any phone number.
     demo_mode: bool = field(default_factory=lambda: _env_bool("DEMO_MODE"))
 
