@@ -11,7 +11,7 @@ import argparse
 import logging
 
 from app.config import load_settings
-from app.db import Database
+from app.db import open_database
 from app.graph import build_engine
 from app.llm import build_llm
 
@@ -24,7 +24,7 @@ def main() -> None:
 
     logging.basicConfig(level=logging.WARNING if args.verbose else logging.CRITICAL)
     settings = load_settings()
-    db = Database(settings.db_path)
+    db = open_database(settings)
     db.init()
     agent = build_engine(settings, db, build_llm(settings))
 

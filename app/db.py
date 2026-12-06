@@ -1,10 +1,21 @@
-"""SQLite storage: doctors, their weekly schedule, appointments and chat history."""
+"""Storage behind one interface, two engines.
+
+`Database` (SQLite) is the zero-setup default for local runs and tests. `PostgresDatabase`
+(app/db_pg.py) is the v2 production store. Both expose the same domain methods
+(get_doctor, create_appointment, ...), so the tools never contain SQL and never know which
+engine they run on. `open_database(settings)` picks one from DATABASE_URL.
+"""
 
 from __future__ import annotations
 
 import sqlite3
 from contextlib import contextmanager
-from typing import Iterator
+from datetime import date, datetime
+from typing import Any, Iterator
+
+
+class SlotTaken(Exception):
+    """The slot was booked by someone else (the database refused the insert)."""
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS doctors (
@@ -53,6 +64,14 @@ CREATE TABLE IF NOT EXISTS handoffs (
     phone       TEXT NOT NULL,
     reason      TEXT NOT NULL,
     created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Days off: one doctor's leave, or the whole clinic closed (doctor_id NULL).
+CREATE TABLE IF NOT EXISTS schedule_exceptions (
+    id         INTEGER PRIMARY KEY,
+    doctor_id  INTEGER REFERENCES doctors(id),
+    day        TEXT NOT NULL,          -- YYYY-MM-DD
+    reason     TEXT NOT NULL DEFAULT ''
 );
 
 -- WhatsApp may deliver the same webhook more than once.
@@ -115,9 +134,89 @@ class Database:
                     SEED_SCHEDULES,
                 )
 
+    # ---- clinic data --------------------------------------------------
+    def get_doctor(self, doctor_id: int) -> dict[str, Any] | None:
+        rows = self.query("SELECT * FROM doctors WHERE id = ?", (doctor_id,))
+        return dict(rows[0]) if rows else None
+
+    def list_doctors(self) -> list[dict[str, Any]]:
+        doctors = []
+        for d in self.query("SELECT * FROM doctors ORDER BY id"):
+            days = self.query("SELECT DISTINCT weekday FROM schedules WHERE doctor_id = ? ORDER BY weekday", (d["id"],))
+            doctors.append({**dict(d), "working_days": [r["weekday"] for r in days]})
+        return doctors
+
+    def schedule_blocks(self, doctor_id: int, weekday: int) -> list[dict[str, Any]]:
+        rows = self.query(
+            "SELECT start_time, end_time, slot_minutes FROM schedules WHERE doctor_id = ? AND weekday = ?",
+            (doctor_id, weekday),
+        )
+        return [dict(r) for r in rows]
+
+    def is_day_off(self, doctor_id: int, day: date) -> bool:
+        rows = self.query(
+            "SELECT 1 FROM schedule_exceptions WHERE day = ? AND (doctor_id IS NULL OR doctor_id = ?) LIMIT 1",
+            (day.isoformat(), doctor_id),
+        )
+        return bool(rows)
+
+    def booked_starts(self, doctor_id: int, day: date) -> set[datetime]:
+        rows = self.query(
+            "SELECT start_at FROM appointments WHERE doctor_id = ? AND status = 'booked' AND start_at LIKE ?",
+            (doctor_id, f"{day.isoformat()}%"),
+        )
+        return {datetime.fromisoformat(r["start_at"]) for r in rows}
+
+    def upcoming_for_patient(self, phone: str, now: datetime) -> list[dict[str, Any]]:
+        rows = self.query(
+            "SELECT a.id, a.doctor_id, a.start_at, a.patient_name, d.name_en, d.name_ar, d.specialty"
+            " FROM appointments a JOIN doctors d ON d.id = a.doctor_id"
+            " WHERE a.patient_phone = ? AND a.status = 'booked' ORDER BY a.start_at",
+            (phone,),
+        )
+        out = [{**dict(r), "start_at": datetime.fromisoformat(r["start_at"])} for r in rows]
+        return [r for r in out if r["start_at"] > now]
+
+    def _insert_appointment(self, c, doctor_id: int, phone: str, name: str, start: datetime) -> int:
+        try:
+            cur = c.execute(
+                "INSERT INTO appointments (doctor_id, start_at, patient_phone, patient_name) VALUES (?, ?, ?, ?)",
+                (doctor_id, start.isoformat(), phone, name),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise SlotTaken from exc
+        return int(cur.lastrowid)
+
+    def create_appointment(self, doctor_id: int, phone: str, name: str, start: datetime, end: datetime) -> int:
+        # SQLite keeps v1's one-booking-per-start rule; Postgres also checks end times.
+        with self.tx() as c:
+            return self._insert_appointment(c, doctor_id, phone, name, start)
+
+    def cancel_appointment(self, appointment_id: int, phone: str) -> bool:
+        cur = self.execute(
+            "UPDATE appointments SET status = 'cancelled' WHERE id = ? AND patient_phone = ? AND status = 'booked'",
+            (appointment_id, phone),
+        )
+        return cur.rowcount == 1
+
+    def reschedule_appointment(self, appointment_id: int, phone: str, start: datetime, end: datetime) -> int:
+        """Cancel the old booking and create the new one in one transaction: never both, never neither."""
+        with self.tx() as c:
+            old = c.execute(
+                "SELECT doctor_id, patient_name FROM appointments WHERE id = ? AND patient_phone = ? AND status = 'booked'",
+                (appointment_id, phone),
+            ).fetchone()
+            if old is None:
+                raise LookupError("appointment not found")
+            c.execute("UPDATE appointments SET status = 'cancelled' WHERE id = ?", (appointment_id,))
+            return self._insert_appointment(c, old["doctor_id"], phone, old["patient_name"], start)
+
+    def add_handoff(self, phone: str, reason: str) -> None:
+        self.execute("INSERT INTO handoffs (phone, reason) VALUES (?, ?)", (phone, reason[:300]))
+
     # ---- chat history -------------------------------------------------
     def add_message(self, phone: str, role: str, text: str) -> None:
-        self.execute("INSERT INTO messages (phone, role, text) VALUES (?, ?, ?)", (phone, role, text))
+        self.execute("INSERT INTO messages (phone, role, text) VALUES (?, ?, ?)", (phone, role, text[:4096]))
 
     def recent_messages(self, phone: str, limit: int = 12) -> list[dict]:
         rows = self.query(
@@ -140,3 +239,13 @@ class Database:
             return True
         except sqlite3.IntegrityError:
             return False
+
+
+def open_database(settings) -> Any:
+    """DATABASE_URL set → PostgreSQL (v2); otherwise the SQLite file at DB_PATH."""
+    url = getattr(settings, "database_url", "")
+    if url:
+        from .db_pg import PostgresDatabase
+
+        return PostgresDatabase(url)
+    return Database(settings.db_path)

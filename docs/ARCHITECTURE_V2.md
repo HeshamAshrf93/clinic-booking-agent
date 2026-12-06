@@ -72,7 +72,7 @@ can't invent a route; at worst it lands in the booking agent, which has its own 
 |---|---|---|
 | FastAPI + Docker + Postgres ✅ | API, container, database schema | 1 |
 | Router agent ✅ | Classifies intent (rules + validated LLM label), picks the next node | 2 |
-| Booking agent + tools | Availability, book, cancel, reschedule (the v1 tools, ported to Postgres) | 3 |
+| Booking agent + tools ✅ | Availability, book, cancel, **reschedule**, days off — on SQLite or Postgres | 3 |
 | FAQ agent | Answers clinic questions (prices, address, prep) from a Qdrant index | 4 |
 | Memory | LangGraph `PostgresSaver` checkpoints per patient thread; patient profile | 5 |
 | Human-in-the-loop | `interrupt()` pauses the graph; staff resolve from a `handoffs` queue | 6 |
@@ -128,5 +128,23 @@ Run the schema tests against the compose database:
 TEST_DATABASE_URL=postgresql://clinic:<password>@localhost:5432/clinic pytest tests/test_pg_schema.py
 ```
 
-During the migration the app still reads `DB_PATH` (SQLite); the booking code moves to `DATABASE_URL`
-in session 3, together with the tools.
+## Storage: one interface, two engines (session 3)
+
+The tools never contain SQL. They call domain methods (`get_doctor`, `booked_starts`,
+`create_appointment`, `reschedule_appointment`, ...) that both engines implement:
+
+| | `Database` (SQLite, `app/db.py`) | `PostgresDatabase` (`app/db_pg.py`) |
+|---|---|---|
+| Used when | `DATABASE_URL` is empty | `DATABASE_URL` is set (docker compose sets it) |
+| Double booking | unique index on (doctor, start) | `EXCLUDE` constraint on overlapping time ranges |
+| Patients | phone on each row | `patients` table, created on first contact |
+| Good for | zero-setup local runs and fast tests | production, several app instances |
+
+- **Reschedule is atomic**: the old booking is cancelled and the new one inserted in one transaction.
+  If the new slot was just taken, the transaction rolls back and the patient keeps the original time.
+- **Days off** (`schedule_exceptions`) remove a doctor's slots for a date, or the whole clinic's.
+- Appointments store their **end time** (slot length from the schedule: 20, 30 or 45 minutes), which is
+  what lets Postgres refuse overlaps between different slot lengths.
+
+The tool tests run on **both** engines: `pytest` uses SQLite; with `TEST_DATABASE_URL` set they run a
+second time on Postgres, including a test where two separate app instances race for the same slot.

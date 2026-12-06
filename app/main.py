@@ -15,7 +15,7 @@ from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 from .config import Settings, load_settings
-from .db import Database
+from .db import open_database
 from .graph import build_engine
 from .llm import LLM, build_llm
 from .voice import MAX_AUDIO_BYTES, TranscriptionError, transcribe
@@ -35,7 +35,7 @@ class ChatIn(BaseModel):
 
 def create_app(settings: Settings | None = None, llm: LLM | None = None, send=send_text) -> FastAPI:
     settings = settings or load_settings()
-    db = Database(settings.db_path)
+    db = open_database(settings)
     db.init()
     agent = build_engine(settings, db, llm or build_llm(settings))
     # One SQLite connection is shared, so handle one conversation turn at a time.

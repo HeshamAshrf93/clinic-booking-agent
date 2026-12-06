@@ -49,6 +49,8 @@ class Settings:
 
     # Storage
     db_path: str = field(default_factory=lambda: os.getenv("DB_PATH", "clinic.db"))
+    # v2: when set, PostgreSQL is used instead of the SQLite file above.
+    database_url: str = field(default_factory=lambda: os.getenv("DATABASE_URL", "").strip())
 
     # Clinic
     clinic_name: str = field(default_factory=lambda: os.getenv("CLINIC_NAME", "Nile Care Clinic"))
