@@ -1,10 +1,14 @@
 """v2: the conversation as a LangGraph state graph.
 
     START → intake ─(empty / rate limited)→ END
-               └→ router ─┬→ booking ──┐
-                          ├→ faq* ─────┤   (*until session 4, FAQ runs on the booking agent,
-                          ├→ handoff ──┤     which can already answer doctor/fee questions)
-                          └→ smalltalk ┴→ finalize → END
+               └→ router ─┬→ booking ─────────────┐
+                          ├→ faq ─(answered)──────┤
+                          │     └─(NO_ANSWER)→ booking
+                          ├→ handoff ─────────────┤
+                          └→ smalltalk ───────────┴→ finalize → END
+
+The FAQ node answers from the knowledge base (RAG over Qdrant). When it can't, the question
+falls through to the booking agent, which has tools, instead of getting a guessed answer.
 
 Each node does one job and writes it to the shared state, so every step is visible in traces
 and testable on its own. The rules that matter (identity from WhatsApp, validated tools, rate
@@ -22,8 +26,10 @@ from langgraph.graph import END, START, StateGraph
 from .agent import RATE_LIMIT_REPLY, BookingAgent, clean_input
 from .config import Settings
 from .db import Database
+from .faq import answer as faq_answer
 from .language import reply_language
 from .llm import LLM
+from .rag import KnowledgeBase
 from .router import BOOKING, FAQ, HANDOFF, SMALLTALK, route
 from .tools import ClinicTools
 from .whatsapp import mask_phone
@@ -59,6 +65,7 @@ class ClinicState(TypedDict, total=False):
     route_source: str
     emergency: bool
     reply: str
+    faq_sources: list[str]
     stop: bool  # True when the turn ends before routing (empty message, rate limit)
 
 
@@ -69,10 +76,18 @@ def _pick(replies: dict[str, str], lang: str | None) -> str:
 class ClinicGraph:
     """Same interface as v1's BookingAgent: `handle(phone, text) -> reply`."""
 
-    def __init__(self, settings: Settings, db: Database, llm: LLM, now: Callable[[], datetime] | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        db: Database,
+        llm: LLM,
+        now: Callable[[], datetime] | None = None,
+        kb: KnowledgeBase | None = None,
+    ) -> None:
         self.settings = settings
         self.db = db
         self.llm = llm
+        self.kb = kb  # None: FAQ questions go straight to the booking agent
         self._now = now
         self.booking_agent = BookingAgent(settings, db, llm, now=now)
         self.graph = self._build()
@@ -98,6 +113,12 @@ class ClinicGraph:
         reply = self.booking_agent.run_turn(state["phone"], state["text"], state.get("history", []), state.get("lang"))
         return {"reply": reply}
 
+    def _faq(self, state: ClinicState) -> ClinicState:
+        result = faq_answer(self.llm, self.kb, self.db, self.settings.clinic_name, state["text"], state.get("lang"))
+        log.info("faq %s -> %s from %s", mask_phone(state["phone"]), "answered" if result.reply else "no answer",
+                 result.sources)
+        return {"reply": result.reply or "", "faq_sources": result.sources}
+
     def _handoff(self, state: ClinicState) -> ClinicState:
         tools = ClinicTools(self.db, state["phone"], self.settings.timezone, now=self._now)
         reason = "EMERGENCY: " + state["text"] if state.get("emergency") else state.get("route_reason") or "router handoff"
@@ -119,24 +140,30 @@ class ClinicGraph:
     def _after_intake(state: ClinicState) -> Literal["router", "__end__"]:
         return END if state.get("stop") else "router"
 
-    @staticmethod
-    def _after_router(state: ClinicState) -> str:
-        return {BOOKING: "booking", FAQ: "booking", HANDOFF: "handoff", SMALLTALK: "smalltalk"}.get(
+    def _after_router(self, state: ClinicState) -> str:
+        faq_node = "faq" if self.kb is not None else "booking"
+        return {BOOKING: "booking", FAQ: faq_node, HANDOFF: "handoff", SMALLTALK: "smalltalk"}.get(
             state.get("intent", BOOKING), "booking"
         )
+
+    @staticmethod
+    def _after_faq(state: ClinicState) -> str:
+        return "finalize" if state.get("reply") else "booking"
 
     def _build(self):
         g = StateGraph(ClinicState)
         g.add_node("intake", self._intake)
         g.add_node("router", self._router)
         g.add_node("booking", self._booking)
+        g.add_node("faq", self._faq)
         g.add_node("handoff", self._handoff)
         g.add_node("smalltalk", self._smalltalk)
         g.add_node("finalize", self._finalize)
 
         g.add_edge(START, "intake")
         g.add_conditional_edges("intake", self._after_intake, ["router", END])
-        g.add_conditional_edges("router", self._after_router, ["booking", "handoff", "smalltalk"])
+        g.add_conditional_edges("router", self._after_router, ["booking", "faq", "handoff", "smalltalk"])
+        g.add_conditional_edges("faq", self._after_faq, ["finalize", "booking"])
         for node in ("booking", "handoff", "smalltalk"):
             g.add_edge(node, "finalize")
         g.add_edge("finalize", END)
@@ -151,8 +178,14 @@ class ClinicGraph:
         return self.run(phone, text).get("reply", "")
 
 
-def build_engine(settings: Settings, db: Database, llm: LLM, now: Callable[[], datetime] | None = None):
+def build_engine(
+    settings: Settings,
+    db: Database,
+    llm: LLM,
+    now: Callable[[], datetime] | None = None,
+    kb: KnowledgeBase | None = None,
+):
     """AGENT_ENGINE=graph (default, v2) or loop (v1 single agent)."""
     if settings.agent_engine == "loop":
         return BookingAgent(settings, db, llm, now=now)
-    return ClinicGraph(settings, db, llm, now=now)
+    return ClinicGraph(settings, db, llm, now=now, kb=kb)

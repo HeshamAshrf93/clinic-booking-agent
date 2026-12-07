@@ -33,7 +33,7 @@ flowchart TD
     G -.->|traces, cost, latency| LF[Langfuse]
 ```
 
-### What runs today (session 2)
+### What runs today (sessions 2–4)
 
 The compiled graph, exported from LangGraph itself (`graph.get_graph().draw_mermaid()`):
 
@@ -42,7 +42,10 @@ graph TD;
 	__start__([start]) --> intake(intake);
 	intake -.->|empty or rate limited| __end__([end]);
 	intake -.-> router(router);
-	router -.->|booking / faq| booking(booking);
+	router -.->|booking| booking(booking);
+	router -.->|faq| faq(faq);
+	faq -.->|answered| finalize;
+	faq -.->|NO_ANSWER| booking;
 	router -.->|handoff| handoff(handoff);
 	router -.->|smalltalk| smalltalk(smalltalk);
 	booking --> finalize(finalize);
@@ -55,7 +58,8 @@ graph TD;
 |---|---|---|
 | `intake` | Trim input, rate limit, load history, store the message, pick the reply language | No |
 | `router` | Rules first (emergency keywords → handoff, greeting/thanks → smalltalk), then an LLM classification forced through a `route` tool and validated against 4 intents; anything invalid → booking | Only when rules don't decide |
-| `booking` | v1's tool-calling agent, unchanged (`BookingAgent.run_turn`) | Yes |
+| `booking` | v1's tool-calling agent (`BookingAgent.run_turn`), with reschedule | Yes |
+| `faq` | RAG over `knowledge/*.md` in Qdrant + live doctor data; replies `NO_ANSWER` → booking | Yes |
 | `handoff` | Opens a `handoffs` ticket; emergencies also tell the patient to call 123 | No |
 | `smalltalk` | Short greeting / thanks reply in the patient's language | No |
 | `finalize` | Stores the reply | No |
@@ -73,7 +77,7 @@ can't invent a route; at worst it lands in the booking agent, which has its own 
 | FastAPI + Docker + Postgres ✅ | API, container, database schema | 1 |
 | Router agent ✅ | Classifies intent (rules + validated LLM label), picks the next node | 2 |
 | Booking agent + tools ✅ | Availability, book, cancel, **reschedule**, days off — on SQLite or Postgres | 3 |
-| FAQ agent | Answers clinic questions (prices, address, prep) from a Qdrant index | 4 |
+| FAQ agent ✅ | Answers clinic questions from a Qdrant index (RAG), with a grounding check | 4 |
 | Memory | LangGraph `PostgresSaver` checkpoints per patient thread; patient profile | 5 |
 | Human-in-the-loop | `interrupt()` pauses the graph; staff resolve from a `handoffs` queue | 6 |
 | MCP server | Exposes the clinic tools to any MCP client (e.g. Claude Desktop) | 7 |
@@ -127,6 +131,38 @@ Run the schema tests against the compose database:
 ```bash
 TEST_DATABASE_URL=postgresql://clinic:<password>@localhost:5432/clinic pytest tests/test_pg_schema.py
 ```
+
+## FAQ agent: RAG over the clinic's knowledge (session 4)
+
+```mermaid
+flowchart LR
+    MD[knowledge/*.md<br/>one chunk per section] -->|embed on start,<br/>only if changed| Q[(Qdrant)]
+    QQ[Patient question] -->|embed| S{top-3 search<br/>above score floor}
+    Q --> S
+    S --> C[Context = chunks +<br/>live doctors & fees from DB]
+    C --> L[LLM: answer only from context<br/>or reply NO_ANSWER]
+    L -->|answer| R[Reply]
+    L -->|NO_ANSWER| B[Booking agent]
+```
+
+- **Knowledge lives in markdown** (`knowledge/clinic_info.md`): address, hours, payment, insurance,
+  follow-up policy, cancellation, preparation per specialty, services, children. Staff can edit it
+  without touching code. Each section carries a `Q:` line with ways patients actually ask.
+- **No fees or schedules in the markdown.** They are read live from the database at question time,
+  so the FAQ answer can never contradict what the booking agent offers.
+- **Self-rebuilding index**: the Qdrant collection name contains a hash of the content and embedder.
+  Edit a file, restart, and the index is rebuilt; old versions are dropped.
+- **Embeddings**: Gemini `gemini-embedding-001` (multilingual, 768 dims) by default;
+  `EMBEDDINGS=local` uses a hashing embedder (words + character 3-grams, IDF-weighted) for tests and
+  offline demos. Local retrieval is weaker, which is one reason for the grounding rule below.
+- **Grounding**: the model gets only the retrieved text and must answer from it or reply exactly
+  `NO_ANSWER`, and the graph then sends the question to the booking agent instead of guessing.
+  Search or model failures do the same.
+- **Qdrant runs two ways** with one API: a server in docker compose (`QDRANT_URL`), or embedded on
+  disk (`./qdrant_data`) for `python chat.py`, with no extra service.
+
+Retrieval is measured properly in session 9 (evaluation). For now, `tests/test_faq.py` checks that
+8 Arabic/English questions find the right section in the top 3 with the local embedder.
 
 ## Storage: one interface, two engines (session 3)
 

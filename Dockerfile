@@ -12,6 +12,8 @@ COPY requirements.txt .
 RUN pip install -r requirements.txt
 
 COPY app ./app
+COPY db ./db
+COPY knowledge ./knowledge
 
 # Run as an unprivileged user; /data holds the SQLite file until the Postgres move.
 RUN useradd --create-home --uid 10001 appuser \
