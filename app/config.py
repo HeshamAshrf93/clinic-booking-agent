@@ -49,6 +49,19 @@ class Settings:
 
     # Storage
     db_path: str = field(default_factory=lambda: os.getenv("DB_PATH", "clinic.db"))
+    # v2 FAQ agent (RAG). Knowledge files live in KB_DIR; the index lives in Qdrant:
+    # a server when QDRANT_URL is set (docker compose), otherwise embedded on disk at QDRANT_PATH.
+    kb_dir: str = field(default_factory=lambda: os.getenv("KB_DIR", "knowledge"))
+    qdrant_url: str = field(default_factory=lambda: os.getenv("QDRANT_URL", "").strip())
+    qdrant_path: str = field(default_factory=lambda: os.getenv("QDRANT_PATH", "qdrant_data"))
+    # "gemini" (multilingual, needs GEMINI_API_KEY) or "local" (hashing, no API calls).
+    embeddings: str = field(default_factory=lambda: os.getenv("EMBEDDINGS", "gemini").strip().lower())
+    embedding_model: str = field(default_factory=lambda: os.getenv("EMBEDDING_MODEL", "gemini-embedding-001"))
+    # Minimum similarity for a knowledge chunk to count; -1 = a sensible default per embedder.
+    rag_min_score: float = field(default_factory=lambda: float(os.getenv("RAG_MIN_SCORE", "-1")))
+
+    # v2: when set, PostgreSQL is used instead of the SQLite file above.
+    database_url: str = field(default_factory=lambda: os.getenv("DATABASE_URL", "").strip())
 
     # Clinic
     clinic_name: str = field(default_factory=lambda: os.getenv("CLINIC_NAME", "Nile Care Clinic"))
@@ -64,6 +77,9 @@ class Settings:
     # Safety limits
     max_agent_steps: int = field(default_factory=lambda: int(os.getenv("MAX_AGENT_STEPS", "6")))
     max_messages_per_hour: int = field(default_factory=lambda: int(os.getenv("MAX_MESSAGES_PER_HOUR", "30")))
+
+    # Conversation engine: "graph" = v2 LangGraph multi-agent (default), "loop" = v1 single agent.
+    agent_engine: str = field(default_factory=lambda: os.getenv("AGENT_ENGINE", "graph").strip().lower())
 
     # Local demo endpoint (/chat). Off by default: it lets the caller pick any phone number.
     demo_mode: bool = field(default_factory=lambda: _env_bool("DEMO_MODE"))

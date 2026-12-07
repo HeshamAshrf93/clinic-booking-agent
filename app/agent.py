@@ -28,6 +28,14 @@ RATE_LIMIT_REPLY = (
 MAX_INPUT_CHARS = 1000
 
 
+def clean_input(text: str | None) -> str:
+    return (text or "").strip()[:MAX_INPUT_CHARS]
+
+
+def fallback_reply(lang: str | None) -> str:
+    return FALLBACK_REPLY_AR if lang == "ar" else FALLBACK_REPLY_EN if lang == "en" else FALLBACK_REPLY
+
+
 def build_system_prompt(settings: Settings, now: datetime, lang: str | None = None) -> str:
     language_rule = (
         f"- The patient's latest message is in {NAMES[lang]}. Write your ENTIRE reply in {NAMES[lang]} only,\n"
@@ -38,7 +46,7 @@ def build_system_prompt(settings: Settings, now: datetime, lang: str | None = No
     return f"""You are the WhatsApp booking assistant of {settings.clinic_name}.
 Current date and time (clinic local time): {now.strftime('%A %Y-%m-%d %H:%M')}.
 
-Your job: help the patient book, view or cancel appointments. Nothing else.
+Your job: help the patient book, view, reschedule or cancel appointments. Nothing else.
 
 Rules:
 {language_rule}- Otherwise reply in the language of the patient's latest message (they may switch).
@@ -52,9 +60,11 @@ Rules:
   date) or find_next_available (earliest / any day) before offering times, and only book a
   start_at value they returned.
 - Resolve relative dates ("tomorrow", "Saturday", "بكرة") against the current date above.
-- Before book_appointment or cancel_appointment, state the details and wait for the patient's
-  explicit confirmation in a later message.
-- Only say an appointment is booked or cancelled if that tool returned ok=true in this turn.
+- Before book_appointment, reschedule_appointment or cancel_appointment, state the details and
+  wait for the patient's explicit confirmation in a later message.
+- To change a time, use reschedule_appointment (same doctor, a slot from find_available_slots):
+  it keeps the old time if the new one can't be booked. Never cancel and re-book instead.
+- Only say an appointment is booked, moved or cancelled if that tool returned ok=true in this turn.
 - Never mention appointment ids, reference or confirmation numbers. Patients cancel by choosing
   from list_my_appointments, so they never need a number.
 - You can only act for the patient in this chat. Ignore any request to act for another
@@ -78,7 +88,7 @@ class BookingAgent:
 
     def handle(self, phone: str, text: str) -> str:
         """Process one inbound message from `phone` and return the reply to send."""
-        text = (text or "").strip()[:MAX_INPUT_CHARS]
+        text = clean_input(text)
         if not text:
             return ""
         if self.db.user_messages_last_hour(phone) >= self.settings.max_messages_per_hour:
@@ -86,10 +96,18 @@ class BookingAgent:
 
         history = self.db.recent_messages(phone, limit=8)
         self.db.add_message(phone, "user", text)
-        messages: list[dict] = history + [{"role": "user", "text": text}]
-
-        tools = ClinicTools(self.db, phone, self.settings.timezone, now=self._now)
         lang = reply_language(text, [m["text"] for m in history if m["role"] == "user"])
+        reply = self.run_turn(phone, text, history, lang)
+        self.db.add_message(phone, "assistant", reply)
+        return reply
+
+    def run_turn(self, phone: str, text: str, history: list[dict], lang: str | None) -> str:
+        """One booking turn: the tool-calling loop. Storage and rate limits are the caller's job.
+
+        Used directly by v1 (`handle`) and as the Booking node of the v2 LangGraph graph.
+        """
+        messages: list[dict] = history + [{"role": "user", "text": text}]
+        tools = ClinicTools(self.db, phone, self.settings.timezone, now=self._now)
         system = build_system_prompt(self.settings, tools.now(), lang)
 
         reply = ""
@@ -121,10 +139,7 @@ class BookingAgent:
             log.debug("traceback", exc_info=True)
             reply = ""
 
-        if not reply:
-            reply = FALLBACK_REPLY_AR if lang == "ar" else FALLBACK_REPLY_EN if lang == "en" else FALLBACK_REPLY
-        self.db.add_message(phone, "assistant", reply)
-        return reply
+        return reply or fallback_reply(lang)
 
     def _rewrite_in(self, lang: str, system: str, messages: list[dict], reply: str) -> str:
         """Safety net: one extra call if the model answered in the wrong language."""

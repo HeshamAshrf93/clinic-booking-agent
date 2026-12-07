@@ -10,9 +10,10 @@ from __future__ import annotations
 import argparse
 import logging
 
-from app.agent import BookingAgent
 from app.config import load_settings
-from app.db import Database
+from app.db import open_database
+from app.graph import build_engine
+from app.rag import open_knowledge_base
 from app.llm import build_llm
 
 
@@ -24,9 +25,9 @@ def main() -> None:
 
     logging.basicConfig(level=logging.WARNING if args.verbose else logging.CRITICAL)
     settings = load_settings()
-    db = Database(settings.db_path)
+    db = open_database(settings)
     db.init()
-    agent = BookingAgent(settings, db, build_llm(settings))
+    agent = build_engine(settings, db, build_llm(settings), kb=open_knowledge_base(settings))
 
     print(f"{settings.clinic_name} booking agent. Type 'exit' to quit.\n")
     while True:

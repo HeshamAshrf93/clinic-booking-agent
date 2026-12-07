@@ -1,3 +1,4 @@
+import os
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -32,3 +33,29 @@ def db() -> Database:
 @pytest.fixture
 def now():
     return lambda: FIXED_NOW
+
+
+# ---- run the same tests on SQLite and, when available, PostgreSQL -------------
+# Set TEST_DATABASE_URL to a throwaway database (e.g. the docker compose one) to include Postgres.
+TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL", "")
+BACKENDS = ["sqlite"] + (["postgres"] if TEST_DATABASE_URL else [])
+
+
+@pytest.fixture(params=BACKENDS)
+def any_db(request):
+    if request.param == "sqlite":
+        database = Database(":memory:")
+        database.init()
+        yield database
+        return
+    from app.db_pg import PostgresDatabase
+
+    database = PostgresDatabase(TEST_DATABASE_URL)
+    database.init()
+    with database._conn.cursor() as cur:
+        cur.execute(
+            "TRUNCATE appointments, messages, handoffs, processed_messages, schedule_exceptions, patients"
+            " RESTART IDENTITY CASCADE"
+        )
+    yield database
+    database.close()

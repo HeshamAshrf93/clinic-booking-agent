@@ -1,0 +1,56 @@
+# Local stack: the agent API + PostgreSQL 16 + Qdrant (FAQ knowledge base).
+#   1. cp .env.example .env   (fill in the API keys and POSTGRES_PASSWORD)
+#   2. docker compose up --build
+#   3. open http://localhost:8000  (with DEMO_MODE=true)
+# Both ports are bound to 127.0.0.1 only, so nothing is exposed to your network.
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: clinic
+      POSTGRES_USER: clinic
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Runs once, on the first start with an empty volume: schema, then demo data.
+      - ./db:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U clinic -d clinic"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  qdrant:
+    image: qdrant/qdrant:latest   # pin a version tag before production
+    volumes:
+      - qdrantdata:/qdrant/storage
+    ports:
+      - "127.0.0.1:6333:6333"   # dashboard: http://localhost:6333/dashboard
+    restart: unless-stopped
+
+  app:
+    build: .
+    env_file: .env
+    environment:
+      # The app uses PostgreSQL whenever DATABASE_URL is set.
+      DATABASE_URL: postgresql://clinic:${POSTGRES_PASSWORD}@db:5432/clinic
+      QDRANT_URL: http://qdrant:6333
+    volumes:
+      - appdata:/data
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  qdrantdata:
+  appdata:

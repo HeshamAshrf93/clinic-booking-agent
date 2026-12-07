@@ -8,12 +8,11 @@ on someone else's behalf even if a message tries to trick it.
 
 from __future__ import annotations
 
-import sqlite3
 from datetime import date, datetime, time, timedelta
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
-from .db import Database
+from .db import Database, SlotTaken
 
 MAX_DAYS_AHEAD = 30
 MAX_ACTIVE_BOOKINGS = 2
@@ -90,6 +89,24 @@ TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "reschedule_appointment",
+        "description": (
+            "Move one of the patient's own upcoming appointments to a new free slot of the same doctor, "
+            "after they confirm. The old time is released only if the new one is booked."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "appointment_id": {"type": "integer"},
+                "new_start_at": {
+                    "type": "string",
+                    "description": "Exact start_at of a free slot for the same doctor, from find_available_slots.",
+                },
+            },
+            "required": ["appointment_id", "new_start_at"],
+        },
+    },
+    {
         "name": "request_human",
         "description": (
             "Hand the conversation to clinic staff. Use for medical questions, complaints, "
@@ -137,6 +154,7 @@ class ClinicTools:
             "book_appointment": self.book_appointment,
             "list_my_appointments": self.list_my_appointments,
             "cancel_appointment": self.cancel_appointment,
+            "reschedule_appointment": self.reschedule_appointment,
             "request_human": self.request_human,
         }
         handler = handlers.get(name)
@@ -148,44 +166,41 @@ class ClinicTools:
             return _err(f"Invalid arguments for {name}: {exc}")
 
     # ---- helpers ------------------------------------------------------
-    def _doctor(self, doctor_id: Any) -> sqlite3.Row | None:
+    def _doctor(self, doctor_id: Any) -> dict[str, Any] | None:
         try:
             doctor_id = int(doctor_id)
         except (TypeError, ValueError):
             return None
-        rows = self.db.query("SELECT * FROM doctors WHERE id = ?", (doctor_id,))
-        return rows[0] if rows else None
+        return self.db.get_doctor(doctor_id)
 
-    def _slots_for_day(self, doctor_id: int, day: date) -> list[datetime]:
-        blocks = self.db.query(
-            "SELECT start_time, end_time, slot_minutes FROM schedules WHERE doctor_id = ? AND weekday = ?",
-            (doctor_id, day.weekday()),
-        )
-        slots: list[datetime] = []
-        for b in blocks:
+    def _slots_for_day(self, doctor_id: int, day: date) -> dict[datetime, int]:
+        """Every working slot of the day, start -> length in minutes (days off have none)."""
+        if self.db.is_day_off(doctor_id, day):
+            return {}
+        slots: dict[datetime, int] = {}
+        for b in self.db.schedule_blocks(doctor_id, day.weekday()):
             start = datetime.combine(day, time.fromisoformat(b["start_time"]), self.tz)
             end = datetime.combine(day, time.fromisoformat(b["end_time"]), self.tz)
             step = timedelta(minutes=b["slot_minutes"])
             t = start
             while t + step <= end:
-                slots.append(t)
+                slots[t] = b["slot_minutes"]
                 t += step
-        return sorted(slots)
+        return dict(sorted(slots.items()))
 
-    def _booked_starts(self, doctor_id: int, day: date) -> set[str]:
-        rows = self.db.query(
-            "SELECT start_at FROM appointments WHERE doctor_id = ? AND status = 'booked' AND start_at LIKE ?",
-            (doctor_id, f"{day.isoformat()}%"),
-        )
-        return {r["start_at"] for r in rows}
+    def _parse_start(self, value: Any) -> datetime | None:
+        try:
+            start = datetime.fromisoformat(str(value))
+        except ValueError:
+            return None
+        if start.tzinfo is None:
+            start = start.replace(tzinfo=self.tz)
+        return start.astimezone(self.tz)
 
     # ---- tools --------------------------------------------------------
     def list_doctors(self) -> dict[str, Any]:
         doctors = []
-        for d in self.db.query("SELECT * FROM doctors ORDER BY id"):
-            days = self.db.query(
-                "SELECT DISTINCT weekday FROM schedules WHERE doctor_id = ? ORDER BY weekday", (d["id"],)
-            )
+        for d in self.db.list_doctors():
             doctors.append(
                 {
                     "doctor_id": d["id"],
@@ -193,7 +208,7 @@ class ClinicTools:
                     "name_ar": d["name_ar"],
                     "specialty": d["specialty"],
                     "fee_egp": d["fee_egp"],
-                    "working_days": [WEEKDAYS[r["weekday"]] for r in days],
+                    "working_days": [WEEKDAYS[w] for w in d["working_days"]],
                 }
             )
         return {"ok": True, "doctors": doctors}
@@ -215,10 +230,10 @@ class ClinicTools:
         all_slots = self._slots_for_day(doctor["id"], day)
         if not all_slots:
             return {"ok": True, "doctor_id": doctor["id"], "date": day.isoformat(), "slots": [],
-                    "note": f"{doctor['name_en']} does not work on {WEEKDAYS[day.weekday()]}."}
+                    "note": f"{doctor['name_en']} does not work on {WEEKDAYS[day.weekday()]} {day.isoformat()}."}
 
-        booked = self._booked_starts(doctor["id"], day)
-        free = [s for s in all_slots if s > now and s.isoformat() not in booked]
+        booked = self.db.booked_starts(doctor["id"], day)
+        free = [s for s in all_slots if s > now and s not in booked]
         return {
             "ok": True,
             "doctor_id": doctor["id"],
@@ -258,20 +273,16 @@ class ClinicTools:
         name = " ".join(str(patient_name or "").split())
         if not (2 <= len(name) <= 60):
             return _err("Ask the patient for their full name first.")
-        try:
-            start = datetime.fromisoformat(str(start_at))
-        except ValueError:
+        start = self._parse_start(start_at)
+        if start is None:
             return _err("start_at must be an exact value from find_available_slots.")
-        if start.tzinfo is None:
-            start = start.replace(tzinfo=self.tz)
-        start = start.astimezone(self.tz)
-
         if start <= self.now():
             return _err("That time has already passed.")
-        if start not in self._slots_for_day(doctor["id"], start.date()):
+        slots = self._slots_for_day(doctor["id"], start.date())
+        if start not in slots:
             return _err("That is not one of the doctor's working slots. Call find_available_slots.")
 
-        upcoming = self._upcoming_for_patient()
+        upcoming = self.db.upcoming_for_patient(self.phone, self.now())
         if len(upcoming) >= MAX_ACTIVE_BOOKINGS:
             return _err(
                 f"The patient already has {MAX_ACTIVE_BOOKINGS} upcoming appointments. "
@@ -279,14 +290,10 @@ class ClinicTools:
             )
 
         try:
-            with self.db.tx() as c:
-                cur = c.execute(
-                    "INSERT INTO appointments (doctor_id, start_at, patient_phone, patient_name)"
-                    " VALUES (?, ?, ?, ?)",
-                    (doctor["id"], start.isoformat(), self.phone, name),
-                )
-                appointment_id = cur.lastrowid
-        except sqlite3.IntegrityError:
+            appointment_id = self.db.create_appointment(
+                doctor["id"], self.phone, name, start, start + timedelta(minutes=slots[start])
+            )
+        except SlotTaken:
             return _err("Sorry, that slot was just taken. Offer the patient other times.")
 
         return {
@@ -303,16 +310,6 @@ class ClinicTools:
             },
         }
 
-    def _upcoming_for_patient(self) -> list[sqlite3.Row]:
-        rows = self.db.query(
-            "SELECT a.*, d.name_en, d.name_ar, d.specialty FROM appointments a"
-            " JOIN doctors d ON d.id = a.doctor_id"
-            " WHERE a.patient_phone = ? AND a.status = 'booked' ORDER BY a.start_at",
-            (self.phone,),
-        )
-        now = self.now()
-        return [r for r in rows if datetime.fromisoformat(r["start_at"]) > now]
-
     def list_my_appointments(self) -> dict[str, Any]:
         return {
             "ok": True,
@@ -322,10 +319,10 @@ class ClinicTools:
                     "doctor": r["name_en"],
                     "doctor_ar": r["name_ar"],
                     "specialty": r["specialty"],
-                    "start_at": r["start_at"],
+                    "start_at": r["start_at"].astimezone(self.tz).isoformat(),
                     "patient_name": r["patient_name"],
                 }
-                for r in self._upcoming_for_patient()
+                for r in self.db.upcoming_for_patient(self.phone, self.now())
             ],
         }
 
@@ -334,14 +331,56 @@ class ClinicTools:
             appointment_id = int(appointment_id)
         except (TypeError, ValueError):
             return _err("appointment_id must be a number from list_my_appointments.")
-        mine = {r["id"]: r for r in self._upcoming_for_patient()}
-        if appointment_id not in mine:
-            # Same answer whether it doesn't exist or belongs to someone else: no information leak.
+        mine = {r["id"]: r for r in self.db.upcoming_for_patient(self.phone, self.now())}
+        # Same answer whether it doesn't exist or belongs to someone else: no information leak.
+        if appointment_id not in mine or not self.db.cancel_appointment(appointment_id, self.phone):
             return _err("No upcoming appointment with that id for this patient.")
-        self.db.execute("UPDATE appointments SET status = 'cancelled' WHERE id = ?", (appointment_id,))
-        return {"ok": True, "cancelled_appointment_id": appointment_id, "start_at": mine[appointment_id]["start_at"]}
+        return {"ok": True, "cancelled_appointment_id": appointment_id,
+                "start_at": mine[appointment_id]["start_at"].astimezone(self.tz).isoformat()}
+
+    def reschedule_appointment(self, appointment_id: Any, new_start_at: str) -> dict[str, Any]:
+        try:
+            appointment_id = int(appointment_id)
+        except (TypeError, ValueError):
+            return _err("appointment_id must be a number from list_my_appointments.")
+        mine = {r["id"]: r for r in self.db.upcoming_for_patient(self.phone, self.now())}
+        if appointment_id not in mine:
+            return _err("No upcoming appointment with that id for this patient.")
+        old = mine[appointment_id]
+        start = self._parse_start(new_start_at)
+        if start is None:
+            return _err("new_start_at must be an exact value from find_available_slots.")
+        if start <= self.now():
+            return _err("That time has already passed.")
+        if start > self.now() + timedelta(days=MAX_DAYS_AHEAD):
+            return _err(f"Bookings open at most {MAX_DAYS_AHEAD} days ahead.")
+        if start == old["start_at"]:
+            return _err("That is already the appointment's time.")
+        slots = self._slots_for_day(old["doctor_id"], start.date())
+        if start not in slots:
+            return _err("That is not one of this doctor's working slots. Call find_available_slots for the same doctor.")
+        try:
+            new_id = self.db.reschedule_appointment(
+                appointment_id, self.phone, start, start + timedelta(minutes=slots[start])
+            )
+        except SlotTaken:
+            return _err("Sorry, that slot was just taken. The original appointment is unchanged; offer other times.")
+        except LookupError:
+            return _err("No upcoming appointment with that id for this patient.")
+        return {
+            "ok": True,
+            "appointment": {
+                "appointment_id": new_id,
+                "doctor": old["name_en"],
+                "doctor_ar": old["name_ar"],
+                "old_start_at": old["start_at"].astimezone(self.tz).isoformat(),
+                "start_at": start.isoformat(),
+                "day": WEEKDAYS[start.weekday()],
+                "patient_name": old["patient_name"],
+            },
+        }
 
     def request_human(self, reason: str) -> dict[str, Any]:
         reason = str(reason or "")[:300]
-        self.db.execute("INSERT INTO handoffs (phone, reason) VALUES (?, ?)", (self.phone, reason))
+        self.db.add_handoff(self.phone, reason)
         return {"ok": True, "handed_off": True, "note": "Tell the patient a staff member will reply soon."}
