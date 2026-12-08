@@ -15,7 +15,7 @@ from typing import Any
 import psycopg
 from psycopg.rows import dict_row
 
-from .db import SlotTaken
+from .db import PROFILE_FIELDS, SlotTaken
 
 DB_DIR = Path(__file__).resolve().parent.parent / "db"
 
@@ -142,6 +142,32 @@ class PostgresDatabase:
         with self._lock, self._conn.transaction(), self._conn.cursor() as cur:
             cur.execute("INSERT INTO handoffs (patient_id, reason) VALUES (%s, %s)",
                         (self._patient_id(cur, phone), reason[:300]))
+
+    # ---- patient memory -----------------------------------------------------
+    def get_profile(self, phone: str) -> dict[str, Any]:
+        rows = self._all("SELECT full_name, preferred_lang, last_doctor_id FROM patients WHERE phone = %s", (phone,))
+        return {k: v for k, v in rows[0].items() if v is not None} if rows else {}
+
+    def save_profile(self, phone: str, **fields: Any) -> None:
+        fields = {k: v for k, v in fields.items() if v is not None and k in PROFILE_FIELDS}
+        if not fields:
+            return
+        sets = ", ".join(f"{k} = %s" for k in fields)
+        with self._lock, self._conn.transaction(), self._conn.cursor() as cur:
+            pid = self._patient_id(cur, phone)
+            cur.execute(f"UPDATE patients SET {sets}, updated_at = now() WHERE id = %s", (*fields.values(), pid))
+
+    def forget_patient(self, phone: str) -> None:
+        """Erase what we remember (profile, chat history). Appointments stay: they are the clinic's records."""
+        with self._lock, self._conn.transaction(), self._conn.cursor() as cur:
+            cur.execute(
+                "UPDATE patients SET full_name = NULL, preferred_lang = NULL, last_doctor_id = NULL, updated_at = now()"
+                " WHERE phone = %s RETURNING id",
+                (phone,),
+            )
+            row = cur.fetchone()
+            if row:
+                cur.execute("DELETE FROM messages WHERE patient_id = %s", (row["id"],))
 
     # ---- chat history -------------------------------------------------------
     def add_message(self, phone: str, role: str, text: str) -> None:

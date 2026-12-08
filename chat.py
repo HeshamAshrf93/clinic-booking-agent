@@ -12,7 +12,7 @@ import logging
 
 from app.config import load_settings
 from app.db import open_database
-from app.graph import build_engine
+from app.graph import build_engine, make_checkpointer
 from app.rag import open_knowledge_base
 from app.llm import build_llm
 
@@ -27,7 +27,9 @@ def main() -> None:
     settings = load_settings()
     db = open_database(settings)
     db.init()
-    agent = build_engine(settings, db, build_llm(settings), kb=open_knowledge_base(settings))
+    agent = build_engine(
+        settings, db, build_llm(settings), kb=open_knowledge_base(settings), checkpointer=make_checkpointer(settings)
+    )
 
     print(f"{settings.clinic_name} booking agent. Type 'exit' to quit.\n")
     while True:

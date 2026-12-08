@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 
 from .config import Settings, load_settings
 from .db import open_database
-from .graph import build_engine
+from .graph import build_engine, make_checkpointer
 from .rag import open_knowledge_base
 from .llm import LLM, build_llm
 from .voice import MAX_AUDIO_BYTES, TranscriptionError, transcribe
@@ -40,7 +40,7 @@ def create_app(settings: Settings | None = None, llm: LLM | None = None, send=se
     db.init()
     if kb is None and llm is None:  # production start: build or reuse the FAQ index
         kb = open_knowledge_base(settings)
-    agent = build_engine(settings, db, llm or build_llm(settings), kb=kb)
+    agent = build_engine(settings, db, llm or build_llm(settings), kb=kb, checkpointer=make_checkpointer(settings))
     # One SQLite connection is shared, so handle one conversation turn at a time.
     # Plenty for a single clinic; move to Postgres + a queue to scale out.
     lock = threading.Lock()

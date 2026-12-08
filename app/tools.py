@@ -296,6 +296,8 @@ class ClinicTools:
         except SlotTaken:
             return _err("Sorry, that slot was just taken. Offer the patient other times.")
 
+        # Long-term memory, written by code from a confirmed booking (never from model guesses).
+        self.db.save_profile(self.phone, full_name=name, last_doctor_id=doctor["id"])
         return {
             "ok": True,
             "appointment": {

@@ -36,7 +36,25 @@ def fallback_reply(lang: str | None) -> str:
     return FALLBACK_REPLY_AR if lang == "ar" else FALLBACK_REPLY_EN if lang == "en" else FALLBACK_REPLY
 
 
-def build_system_prompt(settings: Settings, now: datetime, lang: str | None = None) -> str:
+def memory_block(profile: dict | None, doctors: dict[int, dict] | None = None) -> str:
+    """What we remember about a returning patient, as facts the model may suggest but must confirm."""
+    if not profile:
+        return ""
+    lines = []
+    if profile.get("full_name"):
+        lines.append(f"- Last booking was under the name: {profile['full_name']}")
+    doc = (doctors or {}).get(profile.get("last_doctor_id"))
+    if doc:
+        lines.append(f"- Last doctor: {doc['name_en']} ({doc['name_ar']}), doctor_id {doc['id']}, {doc['specialty']}")
+    if not lines:
+        return ""
+    return (
+        "\nReturning patient (from previous bookings on this WhatsApp number):\n" + "\n".join(lines) +
+        "\n- You may suggest these (\"same name as last time?\"), but confirm before using them. Never assume.\n"
+    )
+
+
+def build_system_prompt(settings: Settings, now: datetime, lang: str | None = None, memory: str = "") -> str:
     language_rule = (
         f"- The patient's latest message is in {NAMES[lang]}. Write your ENTIRE reply in {NAMES[lang]} only,\n"
         f"  even if earlier messages used another language. Use the doctor names in that language.\n"
@@ -47,7 +65,7 @@ def build_system_prompt(settings: Settings, now: datetime, lang: str | None = No
 Current date and time (clinic local time): {now.strftime('%A %Y-%m-%d %H:%M')}.
 
 Your job: help the patient book, view, reschedule or cancel appointments. Nothing else.
-
+{memory}
 Rules:
 {language_rule}- Otherwise reply in the language of the patient's latest message (they may switch).
 - Arabic replies sound like a friendly Egyptian receptionist talking: everyday Egyptian colloquial
@@ -96,19 +114,25 @@ class BookingAgent:
 
         history = self.db.recent_messages(phone, limit=8)
         self.db.add_message(phone, "user", text)
-        lang = reply_language(text, [m["text"] for m in history if m["role"] == "user"])
-        reply = self.run_turn(phone, text, history, lang)
+        profile = self.db.get_profile(phone)
+        lang = reply_language(text, [m["text"] for m in history if m["role"] == "user"]) or profile.get("preferred_lang")
+        reply = self.run_turn(phone, text, history, lang, profile)
         self.db.add_message(phone, "assistant", reply)
         return reply
 
-    def run_turn(self, phone: str, text: str, history: list[dict], lang: str | None) -> str:
+    def run_turn(
+        self, phone: str, text: str, history: list[dict], lang: str | None, profile: dict | None = None
+    ) -> str:
         """One booking turn: the tool-calling loop. Storage and rate limits are the caller's job.
 
         Used directly by v1 (`handle`) and as the Booking node of the v2 LangGraph graph.
         """
         messages: list[dict] = history + [{"role": "user", "text": text}]
         tools = ClinicTools(self.db, phone, self.settings.timezone, now=self._now)
-        system = build_system_prompt(self.settings, tools.now(), lang)
+        memory = ""
+        if profile:
+            memory = memory_block(profile, {d["id"]: d for d in self.db.list_doctors()})
+        system = build_system_prompt(self.settings, tools.now(), lang, memory)
 
         reply = ""
         try:

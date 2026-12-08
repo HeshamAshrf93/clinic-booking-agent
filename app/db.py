@@ -14,6 +14,9 @@ from datetime import date, datetime
 from typing import Any, Iterator
 
 
+PROFILE_FIELDS = ("full_name", "preferred_lang", "last_doctor_id")
+
+
 class SlotTaken(Exception):
     """The slot was booked by someone else (the database refused the insert)."""
 
@@ -64,6 +67,15 @@ CREATE TABLE IF NOT EXISTS handoffs (
     phone       TEXT NOT NULL,
     reason      TEXT NOT NULL,
     created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Long-term memory about a patient, learned in code (never invented by the model).
+CREATE TABLE IF NOT EXISTS patient_profiles (
+    phone           TEXT PRIMARY KEY,
+    full_name       TEXT,
+    preferred_lang  TEXT CHECK (preferred_lang IN ('ar', 'en')),
+    last_doctor_id  INTEGER REFERENCES doctors(id),
+    updated_at      TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 -- Days off: one doctor's leave, or the whole clinic closed (doctor_id NULL).
@@ -213,6 +225,32 @@ class Database:
 
     def add_handoff(self, phone: str, reason: str) -> None:
         self.execute("INSERT INTO handoffs (phone, reason) VALUES (?, ?)", (phone, reason[:300]))
+
+    # ---- patient memory ------------------------------------------------
+    def get_profile(self, phone: str) -> dict[str, Any]:
+        rows = self.query(
+            "SELECT full_name, preferred_lang, last_doctor_id FROM patient_profiles WHERE phone = ?", (phone,)
+        )
+        return {k: v for k, v in dict(rows[0]).items() if v is not None} if rows else {}
+
+    def save_profile(self, phone: str, **fields: Any) -> None:
+        """Upsert only the given fields (full_name, preferred_lang, last_doctor_id); None = leave as is."""
+        fields = {k: v for k, v in fields.items() if v is not None and k in PROFILE_FIELDS}
+        if not fields:
+            return
+        cols = ", ".join(fields)
+        updates = ", ".join(f"{k} = excluded.{k}" for k in fields)
+        self.execute(
+            f"INSERT INTO patient_profiles (phone, {cols}) VALUES (?, {', '.join('?' for _ in fields)})"
+            f" ON CONFLICT(phone) DO UPDATE SET {updates}, updated_at = datetime('now')",
+            (phone, *fields.values()),
+        )
+
+    def forget_patient(self, phone: str) -> None:
+        """Erase what we remember (profile, chat history). Appointments stay: they are the clinic's records."""
+        with self.tx() as c:
+            c.execute("DELETE FROM patient_profiles WHERE phone = ?", (phone,))
+            c.execute("DELETE FROM messages WHERE phone = ?", (phone,))
 
     # ---- chat history -------------------------------------------------
     def add_message(self, phone: str, role: str, text: str) -> None:

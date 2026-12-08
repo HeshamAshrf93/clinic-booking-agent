@@ -31,6 +31,10 @@ CREATE TABLE IF NOT EXISTS doctors (
 
 -- One row per working block. weekday: 0 = Monday ... 6 = Sunday (Python's convention,
 -- so the booking code needs no translation).
+-- Long-term memory: the last doctor a patient booked with (name and language live on patients).
+ALTER TABLE patients ADD COLUMN IF NOT EXISTS last_doctor_id INTEGER REFERENCES doctors(id);
+ALTER TABLE patients ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
+
 CREATE TABLE IF NOT EXISTS schedules (
     id            SERIAL PRIMARY KEY,
     doctor_id     INTEGER NOT NULL REFERENCES doctors(id) ON DELETE CASCADE,

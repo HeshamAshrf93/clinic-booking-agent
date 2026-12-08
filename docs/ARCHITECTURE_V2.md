@@ -33,7 +33,7 @@ flowchart TD
     G -.->|traces, cost, latency| LF[Langfuse]
 ```
 
-### What runs today (sessions 2–4)
+### What runs today (sessions 2–5)
 
 The compiled graph, exported from LangGraph itself (`graph.get_graph().draw_mermaid()`):
 
@@ -48,6 +48,8 @@ graph TD;
 	faq -.->|NO_ANSWER| booking;
 	router -.->|handoff| handoff(handoff);
 	router -.->|smalltalk| smalltalk(smalltalk);
+	router -.->|forget| forget(forget);
+	forget --> finalize;
 	booking --> finalize(finalize);
 	handoff --> finalize;
 	smalltalk --> finalize;
@@ -62,6 +64,7 @@ graph TD;
 | `faq` | RAG over `knowledge/*.md` in Qdrant + live doctor data; replies `NO_ANSWER` → booking | Yes |
 | `handoff` | Opens a `handoffs` ticket; emergencies also tell the patient to call 123 | No |
 | `smalltalk` | Short greeting / thanks reply in the patient's language | No |
+| `forget` | "امسح بياناتي" / "delete my data": erases profile, chat history and checkpoints | No |
 | `finalize` | Stores the reply | No |
 
 Why rules before the LLM: emergencies must never wait on (or be misread by) a model, and greetings
@@ -78,7 +81,7 @@ can't invent a route; at worst it lands in the booking agent, which has its own 
 | Router agent ✅ | Classifies intent (rules + validated LLM label), picks the next node | 2 |
 | Booking agent + tools ✅ | Availability, book, cancel, **reschedule**, days off — on SQLite or Postgres | 3 |
 | FAQ agent ✅ | Answers clinic questions from a Qdrant index (RAG), with a grounding check | 4 |
-| Memory | LangGraph `PostgresSaver` checkpoints per patient thread; patient profile | 5 |
+| Memory ✅ | Patient profile + LangGraph checkpoints per patient thread + forget-me | 5 |
 | Human-in-the-loop | `interrupt()` pauses the graph; staff resolve from a `handoffs` queue | 6 |
 | MCP server | Exposes the clinic tools to any MCP client (e.g. Claude Desktop) | 7 |
 | WhatsApp | Same signed webhook as v1, now driving the graph | 8 |
@@ -131,6 +134,26 @@ Run the schema tests against the compose database:
 ```bash
 TEST_DATABASE_URL=postgresql://clinic:<password>@localhost:5432/clinic pytest tests/test_pg_schema.py
 ```
+
+## Memory (session 5)
+
+Three kinds, each with one job:
+
+| Memory | What | Where | Written by |
+|---|---|---|---|
+| Short-term | Last 8 messages | `messages` table | `intake` / `finalize` |
+| Conversation state | `last_intent`, `turns` per patient | LangGraph checkpoints, `thread_id` = WhatsApp number (`PostgresSaver` or `SqliteSaver`) | the graph, once per turn (`durability="exit"`) |
+| Long-term profile | Name used for the last booking, last doctor, preferred language | `patients` (Postgres) / `patient_profiles` (SQLite) | **code only**: after a confirmed booking, or when the language is clear |
+
+- **The model never writes memory.** The profile is saved by the booking tool after the database
+  accepts a booking, so a hallucinated name can't become a "fact" about the patient.
+- **The model must confirm remembered facts** ("same name as last time?") before using them.
+- **Short replies keep their context**: the router sees the previous turn's intent, and a bare "ok"
+  is answered in the patient's saved language.
+- **State survives restarts**: checkpoints live in the same database as the app.
+- **Forget me**: "امسح بياناتي" / "delete my data" is caught by a rule (no model call) and erases the
+  profile, the chat history and the patient's checkpoints. Appointments stay, because they are the
+  clinic's records; the reply says so.
 
 ## FAQ agent: RAG over the clinic's knowledge (session 4)
 

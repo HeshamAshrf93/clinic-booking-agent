@@ -52,10 +52,14 @@ def any_db(request):
 
     database = PostgresDatabase(TEST_DATABASE_URL)
     database.init()
-    with database._conn.cursor() as cur:
-        cur.execute(
+
+    def wipe():
+        database._all(
             "TRUNCATE appointments, messages, handoffs, processed_messages, schedule_exceptions, patients"
             " RESTART IDENTITY CASCADE"
         )
+
+    wipe()
     yield database
+    wipe()  # leave the database empty for the next test file
     database.close()

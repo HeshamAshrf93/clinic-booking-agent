@@ -22,6 +22,7 @@ BOOKING = "booking"      # book, view, cancel or reschedule an appointment, doct
 FAQ = "faq"              # questions about the clinic: prices, address, hours, services, preparation
 HANDOFF = "handoff"      # medical questions, complaints, payments, emergencies -> staff
 SMALLTALK = "smalltalk"  # greetings, thanks, goodbyes only
+FORGET = "forget"        # "delete my data": rule-only, never chosen by the LLM
 
 INTENTS = (BOOKING, FAQ, HANDOFF, SMALLTALK)
 DEFAULT_INTENT = BOOKING
@@ -54,6 +55,18 @@ _SMALLTALK_CORE = {
 _SMALLTALK_FILLER = {"عليكم", "الخير", "النور", "good", "عامل", "ايه", "إيه", "you", "جزيلا", "جزيلاً",
                      "much", "so", "مع", "يا", "دكتور", "a", "lot"}
 _PUNCT = re.compile(r"[^\w؀-ۿ']+")
+
+
+_FORGET = re.compile(
+    r"(ا|إ)?(مسح|حذف|شيل)(ي|وا)? (كل )?(بيانات|معلومات|داتا)(ي|تي)"
+    r"|انس(ى|ي|اني|اني) خالص"
+    r"|forget (about )?me|delete (all )?my (data|information|info)|erase my (data|information)",
+    re.IGNORECASE,
+)
+
+
+def is_forget_request(text: str) -> bool:
+    return bool(_FORGET.search(text or ""))
 
 
 def is_emergency(text: str) -> bool:
@@ -112,15 +125,18 @@ def _parse_llm_intent(result) -> tuple[str | None, str]:
     return (label if label in INTENTS else None), ""
 
 
-def route(llm: LLM, text: str, history: list[dict] | None = None) -> Route:
+def route(llm: LLM, text: str, history: list[dict] | None = None, last_intent: str | None = None) -> Route:
     if is_emergency(text):
         return Route(HANDOFF, "emergency keywords", "rule", emergency=True)
+    if is_forget_request(text):
+        return Route(FORGET, "patient asked to delete their data", "rule")
     if is_smalltalk(text):
         return Route(SMALLTALK, "greeting / thanks / goodbye", "rule")
 
     recent = [m for m in (history or []) if m.get("role") in {"user", "assistant"}][-4:]
     context = "\n".join(f"{m['role']}: {m['text'][:300]}" for m in recent) or "(none)"
-    prompt = f"Recent conversation:\n{context}\n\nLatest patient message:\n{text}"
+    previous = f"\nThe previous message was handled as: {last_intent}" if last_intent in INTENTS else ""
+    prompt = f"Recent conversation:\n{context}{previous}\n\nLatest patient message:\n{text}"
     try:
         result = llm.complete(ROUTER_PROMPT, [{"role": "user", "text": prompt}], [ROUTE_TOOL])
         intent, reason = _parse_llm_intent(result)
